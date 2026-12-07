@@ -7,23 +7,23 @@ import {
   getProportionalLightingScopeRadius,
   getLightingScopeRadius,
   getSceneScaleSettings
-} from "@text-to-cad/core/lib/viewer/sceneScale.js";
+} from "@cad/core/lib/viewer/sceneScale.js";
 import {
   applyRuntimeModelBounds
-} from "@text-to-cad/core/lib/viewer/modelRuntime.js";
+} from "@cad/core/lib/viewer/modelRuntime.js";
 import {
   THEME_FLOOR_MODES
-} from "@text-to-cad/core/lib/themeSettings.js";
+} from "@cad/core/lib/themeSettings.js";
 import {
   getStageFloorSize,
   createStageFloorPlane,
   createStageFloorGlowPlane,
   createStageShadowPlane
-} from "@text-to-cad/core/lib/viewer/stageTheme.js";
+} from "@cad/core/lib/viewer/stageTheme.js";
 import {
   updateOriginAxis as updateStageOriginAxis,
   updateGridHelper as updateStageGridHelper
-} from "@text-to-cad/core/lib/viewer/stageGrid.js";
+} from "@cad/core/lib/viewer/stageGrid.js";
 import {
   disposeSceneObject
 } from "../viewport/sceneObjects.js";
@@ -150,13 +150,14 @@ export function updateGridHelper(
   floorMode = THEME_FLOOR_MODES.STAGE,
   floorSettings = {}
 ) {
-  // Inspection guides live on the authored world plane. The physical Render
-  // floor may follow the model, but that placement belongs to stage effects.
+  // The grid lies under the model: on the authored world plane, or lower where the model reaches below
+  // it (its lowest point), so it never crosses the part. The Z axis stands on the world origin.
+  const gridZ = Number.isFinite(runtime.modelFloorZBelowModel) ? runtime.modelFloorZBelowModel : 0;
   updateStageOriginAxis(runtime, viewerTheme, radius, 0, {
     disposeSceneObject,
     floorSettings
   });
-  const result = updateStageGridHelper(runtime, viewerTheme, radius, 0, sceneScaleMode, floorMode, {
+  const result = updateStageGridHelper(runtime, viewerTheme, radius, gridZ, sceneScaleMode, floorMode, {
     disposeSceneObject,
     floorSettings
   });

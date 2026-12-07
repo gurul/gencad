@@ -1,0 +1,9 @@
+# api.texttocad.dev's local state: Wrangler's, and any local secrets file it reads (its PostHog keys), are never
+# committed; an example file that names the variables, with no values, is.
+.wrangler
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+node_modules
