@@ -21,11 +21,12 @@ import {
 import {
   clampSceneModelRadius,
   getSceneScaleSettings
-} from "@text-to-cad/core/lib/viewer/sceneScale.js";
+} from "@cad/core/lib/viewer/sceneScale.js";
 import {
   toNumber
-} from "@text-to-cad/core/lib/viewer/modelRuntime.js";
+} from "@cad/core/lib/viewer/modelRuntime.js";
 import {
+  fitRoom,
   originalModelCameraFrame,
   interactiveViewportFitScale,
   interactiveCameraFrameForBounds
@@ -34,14 +35,16 @@ import {
   normalizeCameraProjection,
   CAMERA_PROJECTION,
   clonePerspectiveSnapshot
-} from "@text-to-cad/core/lib/perspective.js";
+} from "@cad/core/lib/perspective.js";
 import {
   mergeBoundsList
-} from "@text-to-cad/core/lib/viewer/autoZoom.js";
+} from "@cad/core/lib/viewer/autoZoom.js";
 import {
   annotatePerspectiveSnapshot
-} from "@text-to-cad/core/lib/perspective.js";
+} from "@cad/core/lib/perspective.js";
 import { requestSceneFrame } from "../viewport/sceneFrames.js";
+import { levelCamera } from "./turntable.js";
+import { readFitClearance } from "../../../lib/fitClearance.js";
 
 export const DEFAULT_DAMPING_FACTOR = 0.14;
 
@@ -110,9 +113,10 @@ export function boundsModelRadius(THREE, bounds, sceneScaleMode) {
 export function resetRuntimeZoomBaseline(runtime) {
   const bounds = runtimeFramingBounds(runtime);
   if (!runtime?.camera || !runtime?.THREE || !bounds) return null;
+  const metrics = getViewportMetrics(runtime);
   const frame = originalModelCameraFrame(runtime.THREE, {
-    camera: runtime.camera, bounds, frameAspect: getViewportMetrics(runtime).aspect,
-    minRadius: getSceneScaleSettings(runtime.sceneScaleMode).minModelRadius,
+    camera: runtime.camera, bounds, frameAspect: metrics.aspect,
+    minRadius: getSceneScaleSettings(runtime.sceneScaleMode).minModelRadius, room: runtimeFitRoom(runtime, metrics),
   });
   if (!frame) return null;
   runtime.zoomBaseHalfHeight = frame.halfHeight;
@@ -200,12 +204,36 @@ export function setRuntimeZoomPercent(runtime, percent) {
 }
 
 // The canvas IS the viewport: it fills the viewer's box and nothing else, so the camera
-// frames and centres in the whole of it.
+// frames in the whole of it, less what the chrome over it covers (`lib/fitClearance.js`).
 export function getViewportMetrics(runtime) {
   const canvas = runtime?.renderer?.domElement;
   const width = Math.max(1, canvas?.clientWidth || canvas?.parentElement?.clientWidth || 1);
   const height = Math.max(1, canvas?.clientHeight || canvas?.parentElement?.clientHeight || 1);
   return { width, height, aspect: width / height };
+}
+
+// The share of the viewport's height a fit frames in, for what the strip and Quick Edit covered at the last fit: the
+// 100% ruler and a resize's rescale read the same, so neither moves with what comes and goes over the picture.
+function runtimeFitRoom(runtime, metrics) {
+  const { top = 0, bottom = 0 } = runtime?.fitClearance || {};
+  return fitRoom(top + bottom, metrics.height);
+}
+
+// The picture fills the view, the chrome over it: a fit frames on the whole view across, and between the strip and
+// Quick Edit down (`lib/fitClearance.js`, read as the fit runs and kept on the runtime as `fitClearance`), whether or
+// not the panel is open. The picture is shifted into the middle of that room by the cameras' view offset
+// (`cadViewShiftY`, applied by the runtime's `syncCameraViewport` at every size), so the orbit's pivot stays the
+// model's centre. Nothing but a fit changes it: what comes and goes over the picture later moves nothing.
+/** How far down of the canvas's middle a fit's room has its middle, in CSS pixels. */
+const fitShift = ({ top = 0, bottom = 0 } = {}) => (top - bottom) / 2;
+
+/** Shift the picture `y` CSS pixels down on both cameras, at the canvas's present size. */
+export function setRuntimeViewShift(runtime, y) {
+  const metrics = getViewportMetrics(runtime);
+  for (const camera of [runtime?.perspectiveCamera, runtime?.orthographicCamera].filter(Boolean)) {
+    camera.userData.cadViewShiftY = Number(y) || 0;
+    runtime.syncCameraViewport?.(camera, metrics.width, metrics.height);
+  }
 }
 
 export function runtimeCameraProjection(runtime) {
@@ -249,13 +277,14 @@ export function runtimeViewportFitScale(runtime, frameMetrics) {
   const camera = runtime?.camera;
   const fitCamera = camera?.isPerspectiveCamera ? camera : runtime?.perspectiveCamera || camera;
   const projected = interactiveViewportFitScale(runtime.THREE, {
-    camera, framing: runtime.interactiveFraming, aspect: frameMetrics?.aspect,
+    camera, framing: runtime.interactiveFraming, aspect: frameMetrics ? frameMetrics.aspect : undefined,
+    room: frameMetrics ? runtimeFitRoom(runtime, frameMetrics) : 1,
   });
   if (Number.isFinite(projected) && projected > 0) return projected;
   return viewportFitScale({
     orthographic: camera?.isOrthographicCamera === true,
     fov: Number(fitCamera?.fov) || 48,
-    aspect: frameMetrics?.aspect
+    aspect: frameMetrics ? frameMetrics.aspect : undefined
   });
 }
 
@@ -471,7 +500,12 @@ export function cancelCameraTransition(runtime, { scheduleIdle = true } = {}) {
   if (!runtime?.cameraTransition) {
     return;
   }
+  // A turn cut short leaves the camera where it is, its up levelled (`turntable.js`): the turn's own of the
+  // moment may lean, and the orbit never rolls. Upright or upside down, as it was nearest to.
+  if (runtime.camera && runtime.controls?.target) levelCamera(runtime.camera, runtime.controls.target);
+  const viewShift = runtime.cameraTransition.viewShift;
   runtime.cameraTransition = null;
+  if (viewShift) setRuntimeViewShift(runtime, viewShift.to);
   if (runtime.controls) {
     runtime.controls.enableDamping = true;
     runtime.controls.dampingFactor = DEFAULT_DAMPING_FACTOR;
@@ -516,6 +550,69 @@ export function applyPerspectiveSnapshot(runtime, perspective, { scheduleIdle = 
   return true;
 }
 
+/**
+ * How an eased camera move turns: the camera's whole orientation, from the one on screen to the one it
+ * ends at (its eye on the destination, looking at its target, with its up), interpolated on the shortest
+ * turn, the eye kept on the camera's own back axis from the moving target at the moving distance. So the
+ * eye goes round its target, never through it: a chord from a camera to the camera turned over (Flip
+ * from straight above, or from any camera square to the board's left-to-right axis) passed through the
+ * target and the view jumped a half turn in one frame, and near it whipped round. And the up turns with
+ * the view, so a camera at a pole, where the world's up gives no direction, keeps the screen's up of
+ * the moment. Null where there is nothing to turn about (an eye on its target).
+ *
+ * A half turn has two ways round: it goes the way that takes the eye toward the screen's right, or, where
+ * the eye goes straight up or down the screen, toward its bottom — never the way the arithmetic's sign
+ * happened to give.
+ */
+function cameraTurn(runtime, endPosition, endTarget, endUp) {
+  const THREE = runtime.THREE;
+  const startDistance = runtime.camera.position.distanceTo(runtime.controls.target);
+  const endDistance = endPosition.distanceTo(endTarget);
+  if (!(startDistance > 1e-9) || !(endDistance > 1e-9) || typeof THREE.Quaternion !== "function") return null;
+  const looking = (eye, target, up) => new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(eye, target, up));
+  // From the orientation on screen (a turn cut short by another goes on from where it was), unless the camera
+  // was moved without being turned to its target since: then from looking at it.
+  const back = runtime.camera.position.clone().sub(runtime.controls.target).normalize();
+  const from = new THREE.Vector3(0, 0, 1).applyQuaternion(runtime.camera.quaternion).dot(back) > 1 - 1e-6
+    ? runtime.camera.quaternion.clone() : looking(runtime.camera.position, runtime.controls.target, runtime.camera.up);
+  const to = looking(endPosition, endTarget, endUp);
+  if (from.dot(to) < 0) to.set(-to.x, -to.y, -to.z, -to.w);
+  if (from.dot(to) < 1e-9) {
+    // A half turn: about the axis `to · from⁻¹` names, whose sign is the way round.
+    const half = to.clone().multiply(from.clone().invert());
+    const along = new THREE.Vector3().crossVectors(new THREE.Vector3(half.x, half.y, half.z), new THREE.Vector3(0, 0, 1).applyQuaternion(from));
+    const right = along.dot(new THREE.Vector3(1, 0, 0).applyQuaternion(from));
+    const way = Math.abs(right) > 1e-6 ? right : -along.dot(new THREE.Vector3(0, 1, 0).applyQuaternion(from));
+    if (way < 0) to.set(-to.x, -to.y, -to.z, -to.w);
+  }
+  return { from, to, startDistance, endDistance };
+}
+
+/**
+ * How long a turn to a view preset (a cube face, an axis ball, Flip) takes: `VIEW_PLANE_TRANSITION_MS` for a quarter
+ * turn, less for a small one and more for a half turn (200ms plus 160ms a half turn), so the camera swings at one even
+ * pace whatever the jump; at once where less motion is asked for.
+ */
+export function viewTurnDurationMs(turn, reducedMotion = prefersReducedMotion()) {
+  if (reducedMotion) return 1;
+  if (!turn) return VIEW_PLANE_TRANSITION_MS;
+  const angle = 2 * Math.acos(Math.min(1, Math.abs(turn.from.dot(turn.to))));
+  return Math.round(VIEW_TURN_BASE_MS + VIEW_TURN_HALF_MS * angle / Math.PI);
+}
+const VIEW_TURN_BASE_MS = 200;
+const VIEW_TURN_HALF_MS = 2 * (VIEW_PLANE_TRANSITION_MS - VIEW_TURN_BASE_MS);
+const prefersReducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
+/** The orientation `turn` has at `t` (0 to 1), along the way its end was chosen to go round. */
+function turnAt(THREE, turn, t) {
+  const { from, to } = turn;
+  const cos = Math.min(1, Math.max(-1, from.dot(to)));
+  if (cos > 1 - 1e-12) return from.clone();
+  const angle = Math.acos(cos), sin = Math.sin(angle);
+  const a = Math.sin((1 - t) * angle) / sin, b = Math.sin(t * angle) / sin;
+  return new THREE.Quaternion(from.x * a + to.x * b, from.y * a + to.y * b, from.z * a + to.z * b, from.w * a + to.w * b).normalize();
+}
+
 export function transitionCameraToPerspectiveSnapshot(runtime, perspective, {
   durationMs = VIEW_PLANE_TRANSITION_MS,
   easing = CAMERA_TRANSITION_EASING.EASE_IN_OUT_CUBIC,
@@ -553,6 +650,7 @@ export function transitionCameraToPerspectiveSnapshot(runtime, perspective, {
   ) {
     return false;
   }
+  endUp.normalize();
   runtime.cameraTransition = {
     startTime: performance.now(),
     durationMs,
@@ -561,7 +659,8 @@ export function transitionCameraToPerspectiveSnapshot(runtime, perspective, {
     startTarget: runtime.controls.target.clone(),
     endTarget,
     startUp: runtime.camera.up.clone(),
-    endUp: endUp.normalize(),
+    endUp,
+    turn: cameraTurn(runtime, endPosition, endTarget, endUp),
     startZoom: runtime.camera.zoom,
     endZoom,
     startOrthographicHalfHeight,
@@ -621,6 +720,11 @@ export function zoomRuntimeToBounds(runtime, bounds, sceneScaleMode, {
     return false;
   }
   const frameMetrics = getViewportMetrics(runtime);
+  // Every fit frames the model on the whole view across and between the strip and Quick Edit down, centred there
+  // (`lib/fitClearance.js`), the panel open or not.
+  runtime.fitClearance = readFitClearance(runtime.renderer?.domElement);
+  const room = runtimeFitRoom(runtime, frameMetrics);
+  const viewShift = fitShift(runtime.fitClearance);
   // Render adjusts its clipping range to the current pose every frame. A fit
   // must use the model's base range, or resetting after zooming out would fit
   // behind the old distant near plane instead of returning to the default view.
@@ -637,7 +741,8 @@ export function zoomRuntimeToBounds(runtime, bounds, sceneScaleMode, {
     minRadius: getSceneScaleSettings(sceneScaleMode).minModelRadius,
     nearClip: fitNearClip,
     viewDirection,
-    viewUp: viewUp || runtime.camera.up?.toArray?.() || WORLD_UP
+    viewUp: viewUp || runtime.camera.up?.toArray?.() || WORLD_UP,
+    room
   });
   if (!frame) {
     return false;
@@ -647,7 +752,7 @@ export function zoomRuntimeToBounds(runtime, bounds, sceneScaleMode, {
   if (originalModelScale) {
     const original = originalModelCameraFrame(runtime.THREE, {
       camera: runtime.camera, bounds: normalizedBounds, frameAspect: frameMetrics.aspect,
-      minRadius: getSceneScaleSettings(sceneScaleMode).minModelRadius, modelOffset
+      minRadius: getSceneScaleSettings(sceneScaleMode).minModelRadius, modelOffset, room
     });
     if (original) {
       frame.halfHeight = original.halfHeight;
@@ -671,13 +776,21 @@ export function zoomRuntimeToBounds(runtime, bounds, sceneScaleMode, {
   const orthographicHalfHeight = runtime.camera.isOrthographicCamera ? frame.halfHeight : null;
 
   if (animate) {
-    return transitionCameraToPerspectiveSnapshot(runtime, snapshot, {
+    const started = transitionCameraToPerspectiveSnapshot(runtime, snapshot, {
       durationMs: VIEW_PLANE_TRANSITION_MS,
       easing: CAMERA_TRANSITION_EASING.EASE_IN_OUT_CUBIC,
       orthographicHalfHeight,
       resetZoomBaselineOnComplete: resetZoomBaseline
     });
+    // The picture slides into its room with the camera, from where the last fit left it.
+    if (started && runtime.cameraTransition) {
+      runtime.cameraTransition.viewShift = { from: Number(runtime.camera.userData?.cadViewShiftY) || 0, to: viewShift };
+    } else {
+      setRuntimeViewShift(runtime, viewShift);
+    }
+    return started;
   }
+  setRuntimeViewShift(runtime, viewShift);
 
   if (runtime.camera.isOrthographicCamera && orthographicHalfHeight) {
     setOrthographicCameraHalfHeight(runtime, orthographicHalfHeight, frameMetrics);
@@ -689,6 +802,9 @@ export function zoomRuntimeToBounds(runtime, bounds, sceneScaleMode, {
   return applied;
 }
 
+/** What the controls announce when the camera's zoom moved without them (a transition's step, a zoom step): the zoom readout's. */
+export const CAMERA_ZOOMED_EVENT = "cad-zoomed";
+
 export function stepCameraTransition(runtime, timestamp) {
   const transition = runtime?.cameraTransition;
   if (!transition || !runtime?.THREE || !runtime?.camera || !runtime?.controls) {
@@ -698,21 +814,20 @@ export function stepCameraTransition(runtime, timestamp) {
   const durationMs = Math.max(transition.durationMs, 1);
   const progress = clamp((timestamp - transition.startTime) / durationMs, 0, 1);
   const eased = easeCameraTransitionProgress(progress, transition.easing);
-  const position = new runtime.THREE.Vector3().lerpVectors(
-    transition.startPosition,
-    transition.endPosition,
-    eased
-  );
   const target = new runtime.THREE.Vector3().lerpVectors(
     transition.startTarget,
     transition.endTarget,
     eased
   );
-  const up = new runtime.THREE.Vector3().lerpVectors(
-    transition.startUp,
-    transition.endUp,
-    eased
-  );
+  // The camera turns about its target (`cameraTurn`), and lands exactly where it was sent, with the up it was given.
+  const { turn } = transition;
+  const turned = turn && progress < 1 ? turnAt(runtime.THREE, turn, eased) : null;
+  const position = turned
+    ? target.clone().addScaledVector(new runtime.THREE.Vector3(0, 0, 1).applyQuaternion(turned), turn.startDistance + ((turn.endDistance - turn.startDistance) * eased))
+    : new runtime.THREE.Vector3().lerpVectors(transition.startPosition, transition.endPosition, eased);
+  const up = turned
+    ? new runtime.THREE.Vector3(0, 1, 0).applyQuaternion(turned)
+    : new runtime.THREE.Vector3().lerpVectors(transition.startUp, transition.endUp, eased);
   runtime.camera.position.copy(position);
   runtime.controls.target.copy(target);
   if (up.lengthSq() > 1e-6) {
@@ -734,6 +849,11 @@ export function stepCameraTransition(runtime, timestamp) {
     runtime.camera.updateProjectionMatrix?.();
   }
   runtime.camera.lookAt(target);
+  if (transition.viewShift) {
+    const { from, to } = transition.viewShift;
+    setRuntimeViewShift(runtime, from + ((to - from) * eased));
+  }
+  runtime.controls.dispatchEvent?.({ type: CAMERA_ZOOMED_EVENT });
 
   if (progress >= 1) {
     if (transition.resetZoomBaselineOnComplete) {
@@ -771,24 +891,26 @@ export function transitionCameraToViewPreset(runtime, preset) {
     runtime.controls.minDistance || 0.01,
     runtime.controls.maxDistance || Infinity
   );
-  // The basis maths lives in viewportCameraKit so the "up is always world up" invariant is
-  // testable without mounting a viewer. It returns world up for EVERY preset, so the orbit
-  // axis is the same from any view.
+  // The basis maths lives in viewportCameraKit, testable without mounting a viewer: every preset
+  // lands upright, a pole exactly on it.
   const basis = viewPlaneCameraBasis(preset, WORLD_UP);
   if (!basis) {
     return false;
   }
   const nextDirection = new runtime.THREE.Vector3(...basis.direction);
   const nextUp = new runtime.THREE.Vector3(...basis.up);
+  const endPosition = currentTarget.clone().add(nextDirection.multiplyScalar(distance));
+  const turn = cameraTurn(runtime, endPosition, currentTarget, nextUp);
   runtime.cameraTransition = {
     startTime: performance.now(),
-    durationMs: VIEW_PLANE_TRANSITION_MS,
+    durationMs: viewTurnDurationMs(turn),
     startPosition: runtime.camera.position.clone(),
-    endPosition: currentTarget.clone().add(nextDirection.multiplyScalar(distance)),
+    endPosition,
     startTarget: currentTarget.clone(),
     endTarget: currentTarget.clone(),
     startUp: runtime.camera.up.clone(),
-    endUp: nextUp
+    endUp: nextUp,
+    turn
   };
   runtime.controls.enableDamping = false;
   runtime.beginInteraction?.();

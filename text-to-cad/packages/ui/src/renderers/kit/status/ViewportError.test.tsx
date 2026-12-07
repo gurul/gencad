@@ -1,8 +1,8 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import ViewportError from './ViewportError.jsx';
-import ViewerAlertCard, { useAlertDismissal } from './ViewerAlertCard.jsx';
+import ViewerAlertCard, { COPIED_MS, useAlertDismissal } from './ViewerAlertCard.jsx';
 import { ViewerMobileContext } from '../../../file-viewer/responsive.js';
 import { viewerLinks } from '../../../file-viewer/navigation/links.js';
 import { ViewerHostContext } from '../../../host/context.js';
@@ -44,6 +44,60 @@ it('says a warning beside the model over it, where it can be put away; with noth
   expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
 });
 
+/** The card and the navbar's icons as a frame and the file viewer show them: what the hook publishes, drawn as buttons. */
+function NavbarCard({ alert, hasContent }: { alert: object | null, hasContent: boolean }) {
+  const [actions, setActions] = React.useState<readonly any[]>([]);
+  const { dismissed, dismiss } = useAlertDismissal(alert, { hasContent, scope: 'gear.step', onNavigationActionsChange: setActions });
+  return <>
+    <nav>{actions.map(action => <button key={action.id} type="button" onClick={action.onInvoke}>{action.label}</button>)}</nav>
+    <ViewerAlertCard alert={alert} hasContent={hasContent} dismissed={dismissed} onDismiss={dismiss} onReload={() => {}} />
+  </>;
+}
+
+it('the navbar\'s icon stands for as long as the alert does, the card open or put away, and toggles a card that can be put away', () => {
+  const warning = { severity: 'warning', title: 'Some faces are open', message: 'The mesh has gaps.' };
+  const icon = () => screen.queryByRole('navigation')!.querySelector('button');
+  const shown = render(<NavbarCard alert={warning} hasContent />);
+  // Open: the card, and its icon beside it.
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(icon()?.textContent).toBe('Some faces are open');
+  // The icon puts it away, as the X does; the icon stays.
+  fireEvent.click(icon()!);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(icon()?.textContent).toBe('Some faces are open');
+  // And brings it back.
+  fireEvent.click(icon()!);
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(icon()).toBeTruthy();
+  // Put away by its X, the icon still brings it back.
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+  expect([screen.queryByRole('alert'), icon()?.textContent]).toEqual([null, 'Some faces are open']);
+  fireEvent.click(icon()!);
+  expect(screen.getByRole('alert')).toBeTruthy();
+  // The alert clears: the icon goes with it.
+  shown.rerender(<NavbarCard alert={null} hasContent />);
+  expect([screen.queryByRole('alert'), icon()]).toEqual([null, null]);
+});
+
+it('a card the model does not survive has its icon too, and the icon leaves it open', () => {
+  const error = { severity: 'error', title: 'Couldn’t load the model', message: 'No model' };
+  const icon = () => screen.queryByRole('navigation')!.querySelector('button');
+  render(<NavbarCard alert={error} hasContent={false} />);
+  expect(icon()?.textContent).toBe('Couldn’t load the model');
+  fireEvent.click(icon()!);
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(icon()?.textContent).toBe('Couldn’t load the model');
+});
+
+it('the icon goes with the view', () => {
+  const actions = vi.fn();
+  function Frame() { useAlertDismissal({ severity: 'warning', title: 'Gaps' }, { hasContent: true, onNavigationActionsChange: actions }); return null; }
+  const shown = render(<Frame />);
+  expect(actions.mock.lastCall?.[0]).toHaveLength(1);
+  shown.unmount();
+  expect(actions.mock.lastCall?.[0]).toEqual([]);
+});
+
 it('offers Retry, and beside it, where the host has a tracker, Report Issue: a new issue saying what the card says', () => {
   const alert = { severity: 'error', title: 'Couldn’t load the model', message: 'No model', reason: 'EOFError', details: 'File: /Users/ada/parts/gear.step', reload: true };
   const onReload = vi.fn();
@@ -69,4 +123,59 @@ it('offers Retry, and beside it, where the host has a tracker, Report Issue: a n
   expect(body).toContain('- File: gear.step\n- CAD: 0.7.5\n- Platform: linux');
   expect(body).toContain('```\nFile: gear.step\n```');
   expect(body).not.toContain('/Users/ada');
+  cleanup();
+  // An error that is the model's to correct is no issue of the project's: no Report Issue, Retry stays.
+  render(<ViewerHostContext.Provider value={testHost({ links: viewerLinks({ version: '0.7.5' }) }) as any}>
+    <ViewerAlertCard alert={{ ...alert, reportable: false }} hasContent={false} onReload={onReload} file="/Users/ada/parts/gear.step" />
+  </ViewerHostContext.Provider>);
+  expect(screen.queryByRole('link', { name: 'Report Issue' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+});
+
+it('copies the whole of Details, however far they scroll, from the icon in their corner, through the host\'s clipboard', async () => {
+  vi.useFakeTimers();
+  try {
+    const traceback = Array.from({ length: 60 }, (_, line) => `  File "/Users/ada/parts/gear.py", line ${line + 1}, in build`);
+    const details = ['File: /Users/ada/parts/gear.step', 'Operation: loading geometry', 'Traceback (most recent call last):', ...traceback,
+      'ValueError: the gear has no teeth'].join('\n');
+    const alert = { severity: 'error', title: 'Couldn’t prepare the model', message: 'The viewer couldn’t finish processing this model.',
+      recovery: 'Try again. If this continues, check the viewer’s terminal output.', details, reload: true };
+    const writeText = vi.fn(async (_text: string | Promise<string>) => {});
+    const host = testHost({ clipboard: { writeText, readText: async () => '', writeImage: async () => {} } });
+    render(<ViewerHostContext.Provider value={host}>
+      <ViewerAlertCard alert={alert} hasContent={false} onReload={() => {}} file="/Users/ada/parts/gear.step" />
+    </ViewerHostContext.Provider>);
+    // Inside Details, at the top-right corner of their box.
+    const disclosure = screen.getByText('Details').closest('details')!;
+    expect(disclosure.open).toBe(false);
+    fireEvent.click(screen.getByText('Details'));
+    expect(disclosure.open).toBe(true);
+    const copy = screen.getByRole('button', { name: 'Copy error details' });
+    expect(disclosure.contains(copy)).toBe(true);
+    expect(copy.closest('[data-alert-details]')?.querySelector('pre')?.textContent).toBe(details);
+
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText.mock.calls).toEqual([[details]]);
+    // A tick for a moment, then the icon again.
+    expect(screen.getByRole('button', { name: 'Error details copied' })).toBe(copy);
+    act(() => { vi.advanceTimersByTime(COPIED_MS); });
+    expect(screen.getByRole('button', { name: 'Copy error details' })).toBe(copy);
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // A clipboard that refuses it is said, never silent; the icon stays, to try again.
+    writeText.mockRejectedValueOnce(new DOMException('Write permission denied.', 'NotAllowedError'));
+    await act(async () => { fireEvent.click(copy); });
+    expect(screen.getByRole('status').textContent).toBe('The details could not be copied. Select them above and copy them.');
+    expect(screen.getByRole('button', { name: 'Copy error details' })).toBe(copy);
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('status')).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
+it('offers no copy where there is no clipboard to copy to', () => {
+  render(<ViewerAlertCard alert={{ severity: 'error', title: 'Broken', message: 'No model', details: 'File: gear.step' }} hasContent={false} onReload={() => {}} />);
+  fireEvent.click(screen.getByText('Details'));
+  expect(screen.getByText('File: gear.step')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Copy error details' })).toBeNull();
 });
