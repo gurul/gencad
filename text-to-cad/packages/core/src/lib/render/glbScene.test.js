@@ -40,10 +40,11 @@ test("the scene is the file's native hierarchy in CAD space, under the kit's con
   assert.equal(scene.meshCount, 3);
 });
 
-test("a file with clips is framed and lit on the box sampled over every pose", () => {
+test("a file with clips is framed at rest, the pose it opens in, and lit on the box sampled over every pose", () => {
   const animatedBounds = { min: [-500, -500, -500], max: [2500, 500, 500] };
-  const scene = createGlbScene(THREE, glbDocument({ animatedBounds }).document);
-  assert.deepEqual([scene.bounds, scene.restBounds], [animatedBounds, animatedBounds]);
+  const { document } = glbDocument({ animatedBounds });
+  const scene = createGlbScene(THREE, document);
+  assert.deepEqual([sceneFramingBounds(scene), scene.bounds], [document.restBounds, animatedBounds]);
 });
 
 test("Inspect wears the viewer's finish and keeps colour, map and opacity; Render restores the authored finish", () => {
@@ -91,4 +92,120 @@ test("dispose releases the document once: geometry, materials and textures, and 
   assert.equal(body.material, steel, "the authored material is back before it is released");
   assert.deepEqual(released, { geometry: 1, material: 1, texture: 1, standIn: 1 });
   assert.doesNotThrow(() => scene.setSurfaceLook(look()), "a late look from the viewport is ignored, never applied to released materials");
+});
+
+// Two nodes that draw, as `glbMeshData.js` marks a file's nodes: a lit box and an unlit one, both
+// named "part" (an exporter's habit), 2 m apart along glTF's X.
+function nodeDocument() {
+  const scene = new THREE.Group();
+  const node = (index, x, material) => {
+    const object = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material);
+    object.position.x = x;
+    object.name = "part";
+    Object.assign(object.userData, { gltfNode: index, gltfNodePath: String(index + 1) });
+    scene.add(object);
+    return object;
+  };
+  const lit = node(0, 0, new THREE.MeshStandardMaterial({ color: "#336699" }));
+  const unlit = node(1, 2, new THREE.MeshBasicMaterial({ color: "#00ff00" }));
+  return { document: { scene, clips: [], cadRootMatrix: new THREE.Matrix4().makeScale(1000, 1000, 1000).toArray(),
+    restBounds: { min: [-500, -500, -500], max: [2500, 500, 500] }, animatedBounds: null }, lit, unlit };
+}
+
+test("a GLB's nodes are what Select picks and Quick Edit names: `n<index>`, the file's `nodes[index]`, with the point hit", () => {
+  const { document, lit, unlit } = nodeDocument();
+  const scene = createGlbScene(THREE, document);
+  scene.object3D.updateMatrixWorld(true);
+  const hit = scene.pick(new THREE.Ray(new THREE.Vector3(2000, 0, 5000), new THREE.Vector3(0, 0, -1)));
+  assert.deepEqual([hit.id, hit.name, hit.point.map(Math.round)], ["n1", "part (n1)", [2000, 0, 500]]);
+  // Its card: its index, its triangles, the size it draws at in the file's metres, its authored material's name.
+  assert.deepEqual(scene.describePart("n0").facts.map(fact => fact.value), ["nodes[0]", "12", "1 × 1 × 1 m"]);
+  // The hover tip's: its name alone, measuring nothing.
+  assert.deepEqual([scene.nameOf("n1"), scene.nameOf("n9")], ["part (n1)", ""]);
+  const named = nodeDocument();
+  named.lit.material.name = "steel";
+  const card = createGlbScene(THREE, named.document);
+  card.object3D.updateMatrixWorld(true);
+  assert.deepEqual(card.describePart("n0").facts.map(fact => fact.value), ["nodes[0]", "12", "1 × 1 × 1 m", "steel"]);
+  assert.deepEqual([scene.hasPart("n0"), scene.hasPart("n9"), scene.units], [true, false, { unit: "m", perWorld: 0.001 }]);
+  assert.deepEqual([lit.userData.partId, unlit.userData.partId], ["n0", "n1"], "what Annotate hangs a mark on");
+  // A pick lights its node; letting go puts back even what the look does not own (an unlit material).
+  scene.setSurfaceLook(look({ authored: true }));
+  scene.setHighlight({ selected: ["n1"] });
+  assert.notEqual(unlit.material.color.getHexString(), "00ff00");
+  scene.setHighlight({ selected: [] });
+  assert.equal(unlit.material.color.getHexString(), "00ff00");
+  // Clip cuts what the look dressed, the look's later stand-ins too, and a pick ignores what it cut away.
+  scene.setClipPlanes([new THREE.Plane(new THREE.Vector3(-1, 0, 0), 1000)]);
+  scene.setSurfaceLook(look());
+  assert.deepEqual([lit.material.clippingPlanes?.length, unlit.material.clippingPlanes?.length], [1, 1]);
+  assert.equal(scene.pick(new THREE.Ray(new THREE.Vector3(2000, 0, 5000), new THREE.Vector3(0, 0, -1))), null);
+  scene.dispose();
+});
+
+test("a GLB of two nodes explodes them apart, its box following, and back to where they were authored", () => {
+  const { document, lit, unlit } = nodeDocument();
+  const scene = createGlbScene(THREE, document);
+  assert.equal(scene.explodeParts, 2);
+  assert.equal(scene.setExplode(1), true);
+  assert.ok(unlit.position.x - lit.position.x > 2, "further apart");
+  assert.ok(scene.bounds.max[0] - scene.bounds.min[0] > 3000, "the box they make");
+  assert.equal(scene.setExplode(1), false, "the same amount moves nothing");
+  scene.setExplode(0);
+  assert.deepEqual([lit.position.x, unlit.position.x, scene.bounds], [0, 2, document.restBounds]);
+  scene.dispose();
+});
+
+test("a GLB's node tree is the view's panel's Model tab: every node under the one it hangs from, the ones that draw its parts", () => {
+  const { document, lit, unlit } = nodeDocument();
+  // A group node over the two: it draws nothing itself, so it is a branch to open, no part.
+  const group = new THREE.Group();
+  group.name = "assembly";
+  group.userData.gltfNode = 2;
+  document.scene.add(group);
+  group.add(lit, unlit);
+  const scene = createGlbScene(THREE, document);
+  const shape = nodes => nodes.map(({ id, label, part, children }) => [id, label, part, shape(children)]);
+  assert.deepEqual(shape(scene.nodeTree), [["n2", "assembly", null, [["n0", "part (n0)", "n0", []], ["n1", "part (n1)", "n1", []]]]]);
+});
+
+test("a GLB's nodes hide and isolate with what is under them, out of the picture, the pick and the fit, the hierarchy untouched", () => {
+  const { document, lit, unlit } = nodeDocument();
+  // A node that draws and holds another: n1 hangs from n0, two metres to its right.
+  lit.add(unlit);
+  const scene = createGlbScene(THREE, document);
+  scene.object3D.updateMatrixWorld(true);
+  const ray = x => new THREE.Ray(new THREE.Vector3(x, 0, 5000), new THREE.Vector3(0, 0, -1));
+  const drawn = mesh => mesh.layers.test(new THREE.Layers());
+  const span = () => { const box = scene.shownBounds(); return box && [Math.round(box.min[0]), Math.round(box.max[0])]; };
+  assert.deepEqual(span(), [-500, 2500]);
+
+  scene.setHiddenParts(["n1", "n9"]);
+  assert.deepEqual(scene.hiddenParts(), ["n1"], "a node that does not draw is ignored");
+  assert.deepEqual([drawn(lit), drawn(unlit), unlit.parent, unlit.visible], [true, false, lit, true], "left out, not moved or made invisible");
+  assert.equal(scene.pick(ray(2000)), null, "a ray passes through what is hidden");
+  assert.deepEqual([span(), scene.selectionBounds(["n1"])], [[-500, 500], null]);
+
+  // Hiding a node takes what is under it, as selecting it lights what is under it.
+  scene.setHiddenParts(["n0"]);
+  assert.deepEqual([drawn(lit), drawn(unlit)], [false, false]);
+  assert.equal(scene.shownBounds(), null);
+
+  // Isolating the node under another leaves its owner out and draws it, which `visible` on the owner could not.
+  scene.setHiddenParts([]);
+  scene.setFocusedParts(["n1"]);
+  assert.deepEqual([drawn(lit), drawn(unlit)], [false, true]);
+  assert.deepEqual([scene.pick(ray(0)), scene.pick(ray(2000))?.id], [null, "n1"]);
+  assert.deepEqual(span(), [1500, 2500]);
+  scene.setFocusedParts([]);
+  assert.deepEqual([drawn(lit), drawn(unlit), span()], [true, true, [-500, 2500]]);
+
+  // Preview's scene is the model as authored: nothing hidden.
+  scene.setHiddenParts(["n1"]);
+  const sibling = scene.createSibling();
+  const copies = [];
+  sibling.object3D.traverse(object => { if (object.isMesh) copies.push(object); });
+  assert.deepEqual([sibling.hiddenParts(), copies.length, copies.every(drawn)], [[], 2, true], "its copies drawn, the hidden one's too");
+  sibling.dispose();
+  scene.dispose();
 });
