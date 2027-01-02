@@ -5,7 +5,7 @@ Every tool, submodule and vendored tree in the repository.
 ## What's here
 
 - **`server/gencad_mcp.py`** — a zero-dependency MCP server (stdlib only,
-  stdio transport) exposing three tools:
+  stdio transport) exposing four tools:
   - `freecad_run` — execute a parametric build script inside `freecadcmd`
   - `freecad_render_section` — slice any solid in a `.FCStd` with a plane and
     render a filled cross-section PNG (material vs. void by containment
@@ -13,6 +13,8 @@ Every tool, submodule and vendored tree in the repository.
     visually verified before anything is printed
   - `enclose_project` — scaffold an [Enclose](enclose.md) project from
     STEP files or a `.FCStd` (and optionally build it)
+  - `unbolt_project` — make an interactive [exploded view](unbolt.md) with
+    labelled line drawings from a `.FCStd` or STEP file
 - **`tools/render_section.py`** — the renderer itself; also usable standalone
   inside `freecadcmd`
 - **`tools/render_iso.py`** — shaded isometric renders: tessellates named
@@ -63,6 +65,11 @@ Every tool, submodule and vendored tree in the repository.
   `.step` or `.FCStd` into an Enclose project and registers gencad's server
   in it, so Claude inside Enclose keeps the FreeCAD tools:
   [docs/enclose.md](enclose.md)
+- **`unbolt/`** — a git submodule pointing at
+  [JosssphZhou/unbolt](https://github.com/JosssphZhou/unbolt) (MIT): an agent
+  skill and browser viewer for exploded 3D models and annotated SVG drawings.
+  gencad's bridge, `tools/unbolt_project.py` (also the MCP tool
+  `unbolt_project`), feeds it your own CAD: [docs/unbolt.md](unbolt.md)
 - **`models/`** — example parts built with this loop. Each `build_*.py` writes
   its `.FCStd`/`.step` beside itself (outputs are gitignored, so run the
   script to regenerate them); `section_*.png` are sample section renders.

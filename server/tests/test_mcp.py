@@ -136,7 +136,7 @@ def test_initialize_and_tools_list():
     assert resp[1]["result"]["serverInfo"]["name"] == "gencad"
     names = {t["name"] for t in resp[2]["result"]["tools"]}
     assert names == {"freecad_run", "freecad_render_section",
-                     "enclose_project"}
+                     "enclose_project", "unbolt_project"}
 
 
 # --- fix 2: freecad_run error paths ----------------------------------------

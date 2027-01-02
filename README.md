@@ -46,6 +46,8 @@ flowchart LR
 - **See:** `freecad_render_section` slices any solid and renders material against void, so hole patterns and
   wall thicknesses can be checked before anything is printed.
 - **Hand off:** `enclose_project` turns a STEP or FreeCAD file into an [Enclose](docs/enclose.md) project.
+- **Take apart:** `unbolt_project` turns the same files into an interactive
+  [exploded view](docs/unbolt.md) with labelled line drawings.
 - **Circuit boards too.** [`pcbtools/`](pcbtools/README.md) routes KiCad boards without the GUI, and checks
   them against KiCad's design rules until there are no errors and no unconnected nets.
 - **Scans to CAD.** [`scan2cad/`](scan2cad/README.md) turns a phone scan into a described, editable draft.
@@ -104,23 +106,24 @@ grid against the real board before a full print.
 | Path | What it is |
 |---|---|
 | `server/` | The MCP server |
-| `tools/` | Section and isometric renderers, and the Enclose bridge |
+| `tools/` | Section and isometric renderers, and the Enclose and Unbolt bridges |
 | `pcbtools/` | Headless KiCad layout automation |
 | `scan2cad/` | Mesh scan to editable CAD draft |
 | `models/` | Example parts. Run a `build_*.py` to generate its files |
 | `text-to-cad/` | Vendored agent skills ([how it is synced](docs/vendoring.md)) |
-| `chili3d/`, `geofield-bracket/`, `enclose/` | Git submodules of other projects |
+| `chili3d/`, `geofield-bracket/`, `enclose/`, `unbolt/` | Git submodules of other projects |
 
 ## Documentation
 
 [Components](docs/components.md) · [Setup](docs/setup.md) · [Prompting](docs/prompting.md) ·
 [PCB and Zener](docs/pcb.md) · [chili3d](docs/chili3d.md) · [geofield-bracket](docs/geofield-bracket.md) ·
-[Enclose](docs/enclose.md) · [Vendoring](docs/vendoring.md)
+[Enclose](docs/enclose.md) · [Unbolt](docs/unbolt.md) · [Vendoring](docs/vendoring.md)
 
 ## Credits and license
 
 gencad is [MIT](LICENSE). It builds on [text-to-cad](https://github.com/earthtojake/text-to-cad) (MIT,
-vendored). Three other projects are linked as submodules under AGPL-3.0:
+vendored) and links [Unbolt](https://github.com/JosssphZhou/unbolt) (MIT)
+as a submodule. Three other submodules are under AGPL-3.0:
 [chili3d](https://github.com/xiangechen/chili3d),
 [geofield-bracket](https://github.com/connorkapoor/geofield-bracket) and
 [Enclose](https://github.com/enclosedev/enclose).
