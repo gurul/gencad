@@ -14,6 +14,7 @@ Config (env):
                      (default: /Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd,
                       falls back to `freecadcmd` on PATH)
 """
+import importlib
 import json
 import os
 import shutil
@@ -127,6 +128,49 @@ TOOLS = [
             "required": ["out_dir"],
         },
     },
+    {
+        "name": "unbolt_project",
+        "description": (
+            "Make an interactive exploded view of an assembly: a folder with "
+            "the Unbolt browser viewer (the unbolt/ submodule) and a GLB of "
+            "the model, one node per solid. The viewer takes the parts apart "
+            "with a slider and saves annotated line drawings as SVG or PNG. "
+            "Give exactly one of fcstd_path or step_path. Parts separate along "
+            "one axis just far enough to clear each other; use parts to "
+            "override a direction, colour or caption. Returns the part labels, "
+            "their explode vectors and the command that serves the folder."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_dir": {"type": "string",
+                            "description": "Absolute path of the viewer folder to create"},
+                "fcstd_path": {"type": "string",
+                               "description": "Absolute path of a .FCStd document"},
+                "step_path": {"type": "string",
+                              "description": "Absolute path of a .step/.stp file"},
+                "objects": {"type": "array", "items": {"type": "string"},
+                            "description": "Show only these object names (or labels). Default: the same selection as enclose_project"},
+                "name": {"type": "string",
+                         "description": "Title (default: the input file stem, title-cased)"},
+                "axis": {"type": "string", "enum": ["x", "y", "z"], "default": "z",
+                         "description": "CAD axis the parts separate along (default z)"},
+                "parts": {"type": "object",
+                          "description": "Overrides keyed by part label",
+                          "additionalProperties": {
+                              "type": "object",
+                              "properties": {
+                                  "color": {"type": "string", "description": "#rrggbb"},
+                                  "role": {"type": "string", "description": "Short caption shown under Info"},
+                                  "explode": {"type": "array", "items": {"type": "number"},
+                                              "minItems": 3, "maxItems": 3,
+                                              "description": "Travel [x, y, z] in CAD mm"}},
+                              "additionalProperties": False}},
+                "overwrite": {"type": "boolean", "default": False,
+                              "description": "Replace a viewer already in out_dir (default false: refuse)"},
+            },
+            "required": ["out_dir"],
+        },
+    },
 ]
 
 
@@ -202,13 +246,12 @@ def tool_render_section(args):
     return "render failed (exit %d)\n%s" % (code, out), True
 
 
-def _load_enclose_project():
+def _load_tool(module):
     tools_dir = os.path.normpath(os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
-    import enclose_project
-    return enclose_project
+    return importlib.import_module(module)
 
 
 def _is_str_list(value):
@@ -241,7 +284,7 @@ def tool_enclose_project(args):
     for p in paths:
         if not os.path.isabs(p):
             return "error: paths must be absolute, got %r" % p, True
-    ep = _load_enclose_project()
+    ep = _load_tool("enclose_project")
     fcstd = args.get("fcstd_path")
     try:
         result = ep.make_project(
@@ -260,10 +303,40 @@ def tool_enclose_project(args):
     return "%s\n%s" % (ep.summarize(result), json.dumps(result, indent=1)), False
 
 
+def tool_unbolt_project(args):
+    """Returns (text, is_error)."""
+    for key in ("out_dir", "fcstd_path", "step_path"):
+        val = args.get(key)
+        if val is None and key != "out_dir":
+            continue
+        if not isinstance(val, str) or not os.path.isabs(val):
+            return "error: %s must be an absolute path, got %r" % (key, val), True
+    if args.get("objects") is not None and not _is_str_list(args["objects"]):
+        return "error: objects must be an array of non-empty strings", True
+    if args.get("name") is not None and (not isinstance(args["name"], str)
+                                         or not args["name"]):
+        return "error: name must be a non-empty string", True
+    if args.get("overwrite") is not None and not isinstance(
+            args["overwrite"], bool):
+        return "error: overwrite must be a boolean", True
+    up = _load_tool("unbolt_project")
+    try:
+        result = up.make_viewer(
+            args["out_dir"], fcstd_path=args.get("fcstd_path"),
+            step_path=args.get("step_path"), objects=args.get("objects"),
+            name=args.get("name"), axis=args.get("axis") or "z",
+            parts=args.get("parts"), overwrite=bool(args.get("overwrite")),
+            freecadcmd=freecadcmd())
+    except (up.UnboltProjectError, OSError, RuntimeError) as e:
+        return "error: %s" % e, True
+    return "%s\n%s" % (up.summarize(result), json.dumps(result, indent=1)), False
+
+
 TOOL_FUNCS = {
     "freecad_run": tool_freecad_run,
     "freecad_render_section": tool_render_section,
     "enclose_project": tool_enclose_project,
+    "unbolt_project": tool_unbolt_project,
 }
 
 

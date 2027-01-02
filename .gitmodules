@@ -7,3 +7,6 @@
 [submodule "enclose"]
 	path = enclose
 	url = https://github.com/enclosedev/enclose.git
+[submodule "unbolt"]
+	path = unbolt
+	url = https://github.com/JosssphZhou/unbolt.git
